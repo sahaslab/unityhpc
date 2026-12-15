@@ -1,0 +1,36 @@
+# Experiment config. Override anything on the command line:  python train.py env_id=Acrobot-v1 seed=3
+exp: ppo
+env_id: CartPole-v1
+seed: 0
+cuda: true
+total_steps: 500000
+num_envs: 8
+num_steps: 128
+lr: 2.5e-4
+gamma: 0.99
+gae_lambda: 0.95
+num_minibatches: 4
+update_epochs: 4
+clip_coef: 0.2
+vf_coef: 0.5
+ent_coef: 0.01
+max_grad_norm: 0.5
+hidden: 64
+log_every: 10
+checkpoint_every: 20
+
+# Run directories must not depend on the time (a requeued job has to find its own checkpoint)
+# and must differ between runs (two runs must never share one). Both are named after the
+# command-line overrides, e.g. runs/ppo/env_id=Acrobot-v1,seed=3
+hydra:
+  run:
+    dir: ${oc.env:USER_RUNS,runs}/${exp}/${hydra.job.override_dirname}
+  sweep:
+    dir: ${oc.env:USER_RUNS,runs}/${exp}
+    subdir: ${hydra.job.override_dirname}
+  job:
+    config:
+      override_dirname:
+        kv_sep: "="
+        item_sep: ","
+        exclude_keys: [exp, hydra.launcher]

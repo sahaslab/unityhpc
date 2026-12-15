@@ -1,0 +1,327 @@
+#!/bin/bash
+# Laptop-side helper for the Unity cluster. Start with `unity init <ssh-host>`, then `unity help`.
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+CONFIG="${UNITY_CONFIG:-${HOME}/.config/unityhpc/config}"
+PROJECT="$(basename "$PWD")"
+
+usage() {
+    cat <<EOF
+unity <command> ...        (config: ${CONFIG})
+
+Setup
+  init [ssh-host] [--account A] [--work DIR] [--dir D]
+                            detect your user, Slurm accounts and /work; write the config;
+                            install the toolkit on the cluster (default host: unity)
+  setup                     re-copy the toolkit and config to the cluster (after a git pull)
+  config                    show the config
+  env [name] [reqs.txt]     build a conda+uv env in <work>/envs/<name> (as a CPU job)
+
+Code and data (the project is the current directory: ${PROJECT})
+  sync                      rsync the project to <work>/<user>/code/${PROJECT}
+  pull <remote> [local]     rsync results back (remote path relative to <work>/<user>)
+
+Jobs (all sync first, then run from the synced project)
+  gpu [sbatch opts] -- "cmd" ["cmd" ...]   submit slurm/gpu.sbatch (several cmds share one GPU)
+  cpu [sbatch opts] -- "cmd" ["cmd" ...]   submit slurm/cpu.sbatch
+  sweep <cmds.txt> [per_task] [sbatch opts]  job array, per_task commands per GPU
+  run "cmd"                 run a command in the project dir on the login node, in the foreground
+  bg "cmd"                  same, but detached (nohup); output in logs/bg-<time>.out. Use for Hydra -m sweeps
+  interactive [salloc opts]  interactive shell on a compute node (default: 1 GPU, 4h)
+
+Monitoring
+  q                         your queued/running jobs with reasons and start estimates
+  log <jobid> [-f]          print (or follow) a job's output
+  gpulog <jobid>            per-minute GPU utilisation recorded by the job
+  attach <jobid>            shell inside a running job (then e.g. nvitop)
+  eff <jobid>               CPU/memory efficiency of a finished job (seff)
+  hist [days]               your recent jobs (sacct), default 2 days
+  cancel <jobid|all>        scancel
+  gpus [-m -e -n -u -a ...] GPU availability, your access and limits (-e: start estimates; -h: help)
+  usage                     storage and fairshare of your account
+  tb [logdir]               TensorBoard on localhost:6006 (default logdir: your runs dir)
+  ssh [cmd]                 shell on the login node (or run cmd)
+EOF
+}
+
+init() {
+    local host="unity"
+    local account=""
+    local work=""
+    local dir="unityhpc"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --account) account="$2"; shift 2 ;;
+            --work) work="$2"; shift 2 ;;
+            --dir) dir="$2"; shift 2 ;;
+            -*) echo "unknown option: $1" >&2; exit 1 ;;
+            *) host="$1"; shift ;;
+        esac
+    done
+    if ! ssh -o BatchMode=yes -o ConnectTimeout=20 "${host}" true; then
+        echo "cannot ssh to '${host}' without a password prompt. Set up a key and a host alias first:" >&2
+        echo "  https://unityhpc.org/documentation/connecting/ssh/   then: unity init <alias>" >&2
+        exit 1
+    fi
+    echo "checking your Slurm accounts on ${host} ..." >&2
+    local info
+    info="$(ssh "${host}" 'bash -s' <<'EOF'
+echo "user|${USER}"
+echo "default|$(sacctmgr -nP show user "${USER}" format=defaultaccount)"
+for a in $(sacctmgr -nP show assoc user="${USER}" format=account | sort -u); do
+    lfs=$(sshare -nP -A "${a}" -o account,user,levelfs | awk -F'|' '$2 == "" {print $3}')
+    w=no
+    if [ -d "/work/${a}" ] && [ -w "/work/${a}" ]; then
+        w=yes
+    fi
+    echo "account|${a}|${lfs:-0}|${w}"
+done
+EOF
+)"
+    local user default
+    user="$(awk -F'|' '$1 == "user" {print $2}' <<< "${info}")"
+    default="$(awk -F'|' '$1 == "default" {print $2}' <<< "${info}")"
+    echo >&2
+    printf "  %-36s %12s  %s\n" "account" "fairshare" "/work/<account> writable" >&2
+    awk -F'|' -v d="${default}" '$1 == "account" {printf "  %-36s %12s  %s%s\n", $2, $3, $4, ($2 == d ? "   (your Slurm default)" : "")}' <<< "${info}" >&2
+    echo >&2
+    if [ -z "${account}" ]; then
+        # Highest fairshare (LevelFS) among accounts with a writable /work directory
+        account="$(awk -F'|' '$1 == "account" && $4 == "yes" {print $3 "|" $2}' <<< "${info}" | sort -t'|' -k1,1 -g -r | head -1 | cut -d'|' -f2)"
+    fi
+    if [ -z "${account}" ]; then
+        echo "none of your accounts has a writable /work/<account>; rerun with --account A --work DIR" >&2
+        exit 1
+    fi
+    work="${work:-/work/${account}}"
+    mkdir -p "$(dirname "${CONFIG}")"
+    cat > "${CONFIG}" <<EOF
+# Written by 'unity init' on $(date +%F). Edit freely, then run 'unity setup' to copy it to the cluster.
+UNITY_HOST="${host}"
+UNITY_USER="${user}"
+UNITY_DIR="${dir}"
+LAB_ACCOUNT="${account}"
+LAB_WORK="${work}"
+EOF
+    echo "wrote ${CONFIG}: account ${account}, storage ${work}/${user}" >&2
+    load_config
+    install_toolkit
+    cat >&2 <<EOF
+
+Next steps:
+  1. On the cluster, add to ~/.zshrc (or ~/.bashrc) so every shell gets the setup:
+       source ~/${UNITY_DIR}/cluster/env.sh
+  2. If ${account} is not your Slurm default (see the table above) and you want it everywhere,
+     OnDemand too, run on the cluster:  unity-slurm-set-default-account ${account}
+  3. If ${LAB_ENV} does not exist yet, build it:  unity env
+  4. Try it:  cd ${REPO}/rl && unity gpu -t 0:20:00 -- "python train.py total_steps=50000"
+EOF
+}
+
+load_config() {
+    if [ ! -f "${CONFIG}" ]; then
+        echo "no config at ${CONFIG}; run 'unity init <ssh-host>' first" >&2
+        exit 1
+    fi
+    source "${CONFIG}"
+    UNITY_DIR="${UNITY_DIR:-unityhpc}"
+    REMOTE_DIR="${UNITY_DIR}"
+    if [ "${UNITY_DIR#/}" = "${UNITY_DIR}" ]; then
+        REMOTE_DIR="~/${UNITY_DIR}"    # relative to the cluster home; expanded by the remote shell
+    fi
+    source "${REPO}/lab.env"
+    REMOTE_PROJECT="${USER_CODE}/${PROJECT}"
+}
+
+install_toolkit() {
+    ssh "${UNITY_HOST}" "mkdir -p ${UNITY_DIR}"
+    # config first: jobs starting mid-update source the new env.sh, which needs it
+    ssh "${UNITY_HOST}" "cat > ${UNITY_DIR}/config.env" < "${CONFIG}"
+    rsync -az --exclude ".git/" --exclude "config.env" --exclude "CLAUDE.local.md" --exclude "AGENTS.local.md" "${REPO}/" "${UNITY_HOST}:${UNITY_DIR}/"
+    remote "mkdir -p ${USER_CODE} ${USER_RUNS} ${USER_WORK}/logs ${USER_WORK}/.cache && ls -ld ${USER_WORK}"
+    echo "toolkit installed in ~/${UNITY_DIR} on ${UNITY_HOST}" >&2
+}
+
+remote() {
+    ssh "${UNITY_HOST}" "bash -lc $(printf "%q" "source ${REMOTE_DIR}/cluster/env.sh; $1")"
+}
+
+remote_tty() {
+    ssh -t "${UNITY_HOST}" "bash -lc $(printf "%q" "source ${REMOTE_DIR}/cluster/env.sh; $1")"
+}
+
+quote_all() {
+    local out=""
+    local arg
+    for arg in "$@"; do
+        out+=" $(printf "%q" "${arg}")"
+    done
+    echo "${out}"
+}
+
+sync_project() {
+    if [ "${PWD}" = "${HOME}" ]; then
+        echo "refusing to sync your home directory; cd into a project first" >&2
+        exit 1
+    fi
+    ssh "${UNITY_HOST}" "mkdir -p ${REMOTE_PROJECT}/logs"
+    rsync -az \
+        --exclude ".git/" --exclude "__pycache__/" --exclude ".venv/" --exclude "logs/" \
+        --exclude "outputs/" --exclude "multirun/" --exclude "runs/" --exclude "wandb/" \
+        --exclude ".DS_Store" --exclude "*.pt" --exclude "*.ckpt" \
+        ./ "${UNITY_HOST}:${REMOTE_PROJECT}/"
+    echo "synced ${PWD} -> ${UNITY_HOST}:${REMOTE_PROJECT}" >&2
+}
+
+# submit TEMPLATE [sbatch opts] -- cmd [cmd ...]
+submit() {
+    local template="$1"
+    shift
+    local opts=()
+    while [ $# -gt 0 ] && [ "$1" != "--" ]; do
+        opts+=("$1")
+        shift
+    done
+    if [ $# -eq 0 ]; then
+        echo "usage: unity ${template%.sbatch} [sbatch opts] -- \"cmd\" [\"cmd\" ...]" >&2
+        exit 1
+    fi
+    shift
+    sync_project
+    remote "cd ${REMOTE_PROJECT} && sbatch --parsable${opts[*]:+$(quote_all "${opts[@]}")} ${REMOTE_DIR}/slurm/${template}$(quote_all "$@")"
+}
+
+find_log() {
+    remote "f=\$(scontrol show job $1 2>/dev/null | awk -F= '/StdOut=/{print \$2}'); [ -n \"\$f\" ] && [ -f \"\$f\" ] && echo \"\$f\" || ls -t ${USER_CODE}/*/logs/*-$1*.out 2>/dev/null | head -1"
+}
+
+cmd="${1:-help}"
+shift || true
+case "${cmd}" in
+    init)
+        init "$@"
+        exit 0
+        ;;
+    help|-h|--help)
+        usage
+        exit 0
+        ;;
+esac
+load_config
+case "${cmd}" in
+    setup)
+        install_toolkit
+        ;;
+    config)
+        cat "${CONFIG}"
+        ;;
+    env)
+        name="${1:-rl}"
+        reqs="${2:-}"
+        if [ -n "${reqs}" ]; then
+            scp -q "${reqs}" "${UNITY_HOST}:${USER_WORK}/requirements-${name}.txt"
+            reqs="${USER_WORK}/requirements-${name}.txt"
+        fi
+        remote "sbatch --parsable -p cpu-preempt,cpu -c 8 --mem=16G -t 2:00:00 -J make_env-${name} -o ${USER_WORK}/logs/make_env-${name}-%j.out --wrap 'bash ${REMOTE_DIR}/cluster/make_env.sh ${name} ${reqs}'"
+        echo "follow with: unity log <jobid> -f"
+        ;;
+    sync)
+        sync_project
+        ;;
+    pull)
+        rsync -az "${UNITY_HOST}:${USER_WORK}/$1" "${2:-.}"
+        ;;
+    gpu)
+        submit gpu.sbatch "$@"
+        ;;
+    cpu)
+        submit cpu.sbatch "$@"
+        ;;
+    sweep)
+        file="$1"
+        per_task="${2:-1}"
+        shift
+        shift || true
+        n=$(grep -cvE '^\s*(#|$)' "${file}")
+        last=$(( (n + per_task - 1) / per_task - 1 ))
+        sync_project
+        remote "cd ${REMOTE_PROJECT} && sbatch --parsable --array=0-${last}%32 --export=ALL,PER_TASK=${per_task}$(quote_all "$@") ${REMOTE_DIR}/slurm/sweep.sbatch $(printf "%q" "${file}")"
+        echo "${n} commands in $(( last + 1 )) array tasks (${per_task} per GPU)" >&2
+        ;;
+    run)
+        sync_project
+        remote "cd ${REMOTE_PROJECT} && $1"
+        ;;
+    bg)
+        sync_project
+        stamp="$(date +%Y%m%d-%H%M%S)"
+        remote "cd ${REMOTE_PROJECT} && nohup bash -c $(printf "%q" "$1") > logs/bg-${stamp}.out 2>&1 < /dev/null & echo \"started on \$(hostname): ${REMOTE_PROJECT}/logs/bg-${stamp}.out\""
+        ;;
+    interactive)
+        if [ $# -eq 0 ]; then
+            set -- -p gpu-preempt,gpu -G 1 -C sm_75 -c 8 --mem=32G -t 4:00:00
+        fi
+        remote_tty "salloc$(quote_all "$@")"
+        ;;
+    q)
+        remote "squeue --me -o '%.10i %.9P %.24j %.8T %.10M %.10l %.5D %.12b %.20R %.20S'"
+        ;;
+    log)
+        f=$(find_log "$1")
+        if [ -z "${f}" ]; then
+            echo "no log found for job $1" >&2
+            exit 1
+        fi
+        echo "# ${f}" >&2
+        if [ "${2:-}" = "-f" ]; then
+            ssh -t "${UNITY_HOST}" "tail -n 100 -f ${f}"
+        else
+            ssh "${UNITY_HOST}" "cat ${f}"
+        fi
+        ;;
+    gpulog)
+        f=$(find_log "$1")
+        ssh "${UNITY_HOST}" "cat ${f%.out}.gpu.csv"
+        ;;
+    attach)
+        remote_tty "srun --jobid $1 --overlap --pty bash -l"
+        ;;
+    eff)
+        remote "seff $1"
+        ;;
+    hist)
+        remote "sacct -X --starttime now-${1:-2}days -o jobid%-14,jobname%-20,partition%-14,state%-12,elapsed,alloctres%-48,nodelist%-16"
+        ;;
+    cancel)
+        if [ "$1" = "all" ]; then
+            remote "scancel --me"
+        else
+            remote "scancel $1"
+        fi
+        ;;
+    gpus)
+        remote_tty "python3 ${REMOTE_DIR}/cluster/gpus.py$(quote_all "$@")"
+        ;;
+    usage)
+        remote "df -h ${LAB_WORK}; echo; du -sh ${LAB_WORK}/* 2>/dev/null | sort -h; echo; squota; echo; ws_list 2>/dev/null; echo; sshare -A ${LAB_ACCOUNT} -l -o account,user,rawusage,levelfs,fairshare"
+        ;;
+    tb)
+        logdir="${1:-${USER_RUNS}}"
+        port=$(( 6006 + RANDOM % 1000 ))
+        echo "TensorBoard: http://localhost:6006  (Ctrl-C to stop)" >&2
+        ssh -t -L "6006:localhost:${port}" "${UNITY_HOST}" "bash -lc $(printf "%q" "source ${REMOTE_DIR}/cluster/env.sh; tensorboard --logdir ${logdir} --host localhost --port ${port}")"
+        ;;
+    ssh)
+        if [ $# -eq 0 ]; then
+            ssh -t "${UNITY_HOST}"
+        else
+            remote "$*"
+        fi
+        ;;
+    *)
+        echo "unknown command: ${cmd}" >&2
+        usage
+        exit 1
+        ;;
+esac

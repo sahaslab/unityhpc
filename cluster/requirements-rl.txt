@@ -1,0 +1,11 @@
+torch==2.15.0
+numpy
+gymnasium[mujoco,classic-control]
+hydra-core
+hydra-submitit-launcher
+submitit
+tensorboard
+wandb
+tqdm
+pandas
+nvitop

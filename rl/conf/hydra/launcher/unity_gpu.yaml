@@ -1,0 +1,21 @@
+# Slurm launcher for Hydra sweeps (one array task per run):
+#   python train.py -m hydra/launcher=unity_gpu seed=0,1,2,3 env_id=CartPole-v1,Acrobot-v1
+# Override any field:  hydra.launcher.timeout_min=2880 hydra.launcher.constraint=a100
+defaults:
+  - submitit_slurm
+
+account: ${oc.env:LAB_ACCOUNT}
+partition: gpu-preempt,gpu
+constraint: sm_75
+gpus_per_node: 1
+cpus_per_task: 8
+mem_gb: 32
+timeout_min: 720
+array_parallelism: 32
+max_num_timeout: 20
+submitit_folder: ${hydra.sweep.dir}/.submitit/%j
+additional_parameters:
+  requeue: true
+  open-mode: append
+setup:
+  - source ${oc.env:UNITYHPC_DIR,${oc.env:HOME}/unityhpc}/cluster/env.sh

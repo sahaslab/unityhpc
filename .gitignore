@@ -1,0 +1,9 @@
+logs/
+runs/
+outputs/
+multirun/
+__pycache__/
+.DS_Store
+config.env
+CLAUDE.local.md
+AGENTS.local.md
